@@ -6,7 +6,7 @@ return [
 
     'name' => 'Redam',
 
-    'version' => '0.2.1',
+    'version' => '0.3.0',
 
     'env' => 'production',
 
