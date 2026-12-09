@@ -50,6 +50,25 @@ class Local implements Type
         return $scriptOutput;
     }
 
+    public function execute(OutputInterface $output, string $serverName, string $command, bool $isQuiet): string
+    {
+        if (!$isQuiet) {
+            $output->writeln(sprintf('Executing: %s', $command));
+        }
+
+        [$exitCode, $commandOutput] = $this->command->process($command, $isQuiet);
+
+        if (0 !== $exitCode) {
+            throw new ScriptException(sprintf('Error while executing command: %s', $command));
+        }
+
+        if (!is_string($commandOutput)) {
+            throw new ScriptException(sprintf('Invalid command output: %s', $commandOutput));
+        }
+
+        return $commandOutput;
+    }
+
     public function download(
         OutputInterface $output,
         string $serverName,

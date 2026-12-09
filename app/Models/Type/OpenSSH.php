@@ -167,6 +167,34 @@ class OpenSSH implements Type
         return $scriptOutput;
     }
 
+    public function execute(OutputInterface $output, string $serverName, string $command, bool $isQuiet): string
+    {
+        $sshCommand = sprintf(
+            'ssh -o "StrictHostKeyChecking accept-new" -o LogLevel=QUIET %s -p %d %s@%s -t %s',
+            $this->getAuth($serverName),
+            $this->server->getPort($serverName),
+            $this->server->getUser($serverName),
+            $this->server->getHost($serverName),
+            escapeshellarg($command)
+        );
+
+        if (!$isQuiet) {
+            $output->writeln($sshCommand);
+        }
+
+        [$exitCode, $commandOutput] = $this->command->process($sshCommand, $isQuiet);
+
+        if (0 !== $exitCode) {
+            throw new ScriptException(sprintf('Error while executing command: %s', $command));
+        }
+
+        if (!is_string($commandOutput)) {
+            throw new ScriptException(sprintf('Invalid command output: %s', $commandOutput));
+        }
+
+        return $commandOutput;
+    }
+
     public function download(
         OutputInterface $output,
         string $serverName,

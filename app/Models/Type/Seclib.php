@@ -188,6 +188,57 @@ class Seclib implements Type
         return $scriptOutput;
     }
 
+    public function execute(OutputInterface $output, string $serverName, string $command, bool $isQuiet): string
+    {
+        try {
+            $connection = $this->getConnection($serverName);
+        } catch (RandomException|\SodiumException $exception) {
+            throw new ScriptException(sprintf('Could not connect to SSH because: %s', $exception->getMessage()));
+        }
+
+        if (!$isQuiet) {
+            $output->writeln(
+                sprintf(
+                    'Executing on: %s@%s: %s',
+                    $this->server->getUser($serverName),
+                    $this->server->getHost($serverName),
+                    $command
+                )
+            );
+        }
+
+        $completeOutput = '';
+
+        try {
+            $connection->exec(
+                "{$command} 2>&1 ; echo Exit status: $?",
+                function (string $chunk) use (&$completeOutput, $isQuiet): void {
+                    if (!$isQuiet) {
+                        echo $chunk;
+                    }
+
+                    $completeOutput .= $chunk;
+                }
+            );
+        } catch (RandomException $exception) {
+            throw new ScriptException(sprintf('Invalid command output: %s', $exception->getMessage()));
+        }
+
+        $completeOutput = rtrim($completeOutput, "\n");
+
+        [$exitCode, $commandOutput] = $this->command->processResult($completeOutput);
+
+        if (0 !== $exitCode) {
+            throw new ScriptException(sprintf('Error while executing command: %s', $command));
+        }
+
+        if (!is_string($commandOutput)) {
+            throw new ScriptException(sprintf('Invalid command output: %s', $commandOutput));
+        }
+
+        return $commandOutput;
+    }
+
     public function download(
         OutputInterface $output,
         string $serverName,

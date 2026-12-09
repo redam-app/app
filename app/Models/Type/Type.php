@@ -28,6 +28,11 @@ interface Type
         bool $isQuiet
     ): string;
 
+    /**
+     * Executes a plain shell command (e.g. a pre or post command) on the server, without copying a script.
+     */
+    public function execute(OutputInterface $output, string $serverName, string $command, bool $isQuiet): string;
+
     public function download(
         OutputInterface $output,
         string $serverName,
