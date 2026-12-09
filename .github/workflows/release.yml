@@ -120,6 +120,10 @@ jobs:
           sed -i -E "s/('version' => ')[^']*(')/\1${VERSION}\2/" config/app.php
           sed -i -E "s/^Version: .*/Version: ${VERSION}/" build/linux/debian/DEBIAN/control
 
+          # Phpacker only sends GITHUB_TOKEN when it is in $_ENV, without it the GitHub API rate limit of the shared
+          # runner IP makes the download of the PHP binaries fail
+          echo 'variables_order = "EGPCS"' > "$(php -r 'echo PHP_CONFIG_FILE_SCAN_DIR;')/99-release.ini"
+
           composer install --ansi --no-interaction --no-progress
           composer build
 
