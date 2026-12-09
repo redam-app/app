@@ -14,9 +14,23 @@ namespace App\Models\Ssh;
 class Socket
 {
     /**
+     * Whether a read that times out keeps waiting instead of failing, see waitIndefinitely().
+     */
+    private bool $waitIndefinitely = false;
+
+    /**
      * @param resource $stream
      */
     private function __construct(private $stream) {}
+
+    /**
+     * Lets reads wait for data as long as it takes. Used once the connection is established, because a remote
+     * command may run for minutes without any output (e.g. database migrations or cache warmup).
+     */
+    public function waitIndefinitely(): void
+    {
+        $this->waitIndefinitely = true;
+    }
 
     public static function connectTcp(string $host, int $port, float $timeout = 10.0): self
     {
@@ -90,6 +104,15 @@ class Socket
             $remaining = $length - strlen($buffer);
             $chunk = fread($this->stream, $remaining > 0 ? $remaining : 1);
 
+            // a read timeout makes fread() return false (or an empty string), although the connection is still open
+            if ((false === $chunk || '' === $chunk) && $this->hasTimedOut()) {
+                if ($this->waitIndefinitely) {
+                    continue;
+                }
+
+                throw new SshException('Timed out while waiting for data from the server.');
+            }
+
             if (false === $chunk || ('' === $chunk && feof($this->stream))) {
                 throw new SshException('Connection closed while reading data.');
             }
@@ -121,5 +144,12 @@ class Socket
         if (is_resource($this->stream)) {
             fclose($this->stream);
         }
+    }
+
+    private function hasTimedOut(): bool
+    {
+        $metaData = stream_get_meta_data($this->stream);
+
+        return true === $metaData['timed_out'];
     }
 }

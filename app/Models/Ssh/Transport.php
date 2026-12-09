@@ -60,6 +60,9 @@ class Transport
 
         $this->exchangeVersions();
         $this->performKeyExchange($host, $port);
+
+        // the timeout only guards the connection setup, a command may then run without output for any length of time
+        $this->socket->waitIndefinitely();
     }
 
     public function getSessionId(): string
