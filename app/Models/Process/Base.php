@@ -8,6 +8,7 @@ use App\Exceptions\MissingConfigException;
 use App\Exceptions\ScriptException;
 use App\Exceptions\ServerNotFoundException;
 use App\Models\Config;
+use App\Models\Type\Docker;
 use App\Models\Type\Local;
 use App\Models\Type\OpenSSH;
 use App\Models\Type\Remote;
@@ -35,6 +36,7 @@ abstract class Base
         protected Config $config,
         protected Application $app,
         protected Path $path,
+        protected Docker $docker,
         protected Local $local,
         protected OpenSSH $openSsh,
         protected Remote $remote,
@@ -52,7 +54,7 @@ abstract class Base
 
                 if ('local' === $serverType && ('localhost' === $host || '127.0.0.1' === $host)) {
                     $serverName = $server;
-                } elseif ('local' !== $serverType) {
+                } elseif ('local' !== $serverType && 'docker' !== $serverType) {
                     $serverHost = $this->config->requiredValue($server, 'host');
 
                     if ($serverHost === $host) {
@@ -583,6 +585,9 @@ abstract class Base
 
     private function getType(string $serverType): Type
     {
+        if ('docker' === $serverType) {
+            return $this->docker;
+        }
         if ('local' === $serverType) {
             return $this->local;
         }

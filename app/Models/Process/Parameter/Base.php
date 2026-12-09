@@ -106,7 +106,8 @@ abstract class Base
             } elseif ('host' === $source) {
                 $type = $this->config->value($sectionId, 'type');
 
-                if ('local' === $type) {
+                // a Docker server runs the scripts inside the container, where the database is local
+                if ('local' === $type || 'docker' === $type) {
                     $parameters[$target] = 'localhost';
                 }
             }

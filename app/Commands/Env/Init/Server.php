@@ -28,8 +28,17 @@ class Server extends Base
     {
         return [
             $this->prepareInputOption('name', 'Name of server'),
-            $this->prepareDefaultInputOption('type', 'local', 'Server type (local/openssh/remote/seclib/ssh)'),
-            $this->prepareInputOption('host', 'Host if type != local'),
+            $this->prepareDefaultInputOption(
+                'type',
+                'local',
+                'Server type (docker/local/openssh/remote/seclib/ssh)'
+            ),
+            $this->prepareInputOption('host', 'Host if type == openssh/remote/seclib/ssh'),
+            $this->prepareInputOption('container', 'Name or id of the container if type == docker'),
+            $this->prepareInputOption(
+                'containerUser',
+                'User that runs the scripts in the container if type == docker (default: the image user)'
+            ),
             $this->prepareInputOption('sshUser', 'User if type == openssh/seclib/ssh'),
             $this->prepareDefaultInputOption('sshPort', 22, 'Port if type == openssh/seclib/ssh'),
             $this->prepareDefaultInputOption(
@@ -55,9 +64,12 @@ class Server extends Base
         $name = $this->getRequiredOption('name', 'No server name specified!');
         $type = $this->getAllowedOption(
             'type',
-            ['local', 'openssh', 'remote', 'seclib', 'ssh'],
+            ['docker', 'local', 'openssh', 'remote', 'seclib', 'ssh'],
             'Invalid server type specified: %s'
         );
+
+        $container = 'docker' === $type ? $this->getRequiredOption('container', 'No container specified!') : null;
+        $containerUser = 'docker' === $type ? $this->getOption('containerUser') : null;
 
         $host = in_array($type, ['remote', 'openssh', 'seclib', 'ssh']) ? $this->getRequiredOption(
             'host',
@@ -100,6 +112,8 @@ class Server extends Base
             $name,
             $type,
             $host,
+            $container,
+            $containerUser,
             $sshPort,
             $sshUser,
             $sshAuth,

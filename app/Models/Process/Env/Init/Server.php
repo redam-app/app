@@ -17,6 +17,8 @@ class Server extends Base
         string $name,
         string $type,
         ?string $host,
+        ?string $container,
+        ?string $containerUser,
         ?string $sshPort,
         ?string $sshUser,
         ?string $sshAuth,
@@ -31,6 +33,16 @@ class Server extends Base
         if (in_array($type, ['openssh', 'remote', 'seclib', 'ssh'])) {
             if (null !== $host) {
                 $this->config->set($name, 'host', $host);
+            }
+        }
+
+        if ('docker' === $type) {
+            if (null !== $container) {
+                $this->config->set($name, 'container', $container);
+            }
+
+            if (null !== $containerUser && '' !== $containerUser) {
+                $this->config->set($name, 'user', $containerUser);
             }
         }
 
