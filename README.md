@@ -85,3 +85,16 @@ composer bin
 ```bash
 composer deb
 ```
+
+## Release
+
+Releases are built by the GitHub Actions workflow `Release` (`.github/workflows/release.yml`) in a `cosyses/ubuntu`
+container, no local containers are needed. It raises the version, runs `composer build`, commits the built files,
+tags the version, pushes and creates the GitHub release. Commit and push first, then start it with:
+
+```bash
+./release.sh [major|minor|patch] ["message"]   # default: patch, message: subject of the last commit
+```
+
+The script waits for the run and pulls the release commit afterwards. Without the script:
+`gh workflow run release.yml --ref master -f bump=patch -f message="..."`.

@@ -1,0 +1,157 @@
+name: Release
+
+# Raises the version in config/app.php and build/linux/debian/DEBIAN/control, builds the Phar, the binaries and the
+# Debian package with "composer build", commits the result (the README and "redam update" download the built files
+# from the tagged commit), tags the version, pushes the branch and the tag and creates a GitHub release.
+# Started with ./release.sh or: gh workflow run release.yml --ref master -f bump=patch -f message="..."
+
+on:
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: Part of the version to increase
+        type: choice
+        options:
+          - patch
+          - minor
+          - major
+        default: patch
+      message:
+        description: "Commit message and release title (default: subject of the last commit)"
+        type: string
+        required: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    container: cosyses/ubuntu:22.04
+    env:
+      GITHUB_TOKEN: ${{ github.token }}
+    steps:
+      - name: Check branch
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          BRANCH: ${{ github.ref_name }}
+        run: |
+          if [[ "${REF_TYPE}" != "branch" ]] || { [[ "${BRANCH}" != "master" ]] && [[ ! "${BRANCH}" =~ ^version/ ]]; }; then
+            >&2 echo "Releases are only created from master or a version/* branch, current ref: ${BRANCH}"
+            exit 1
+          fi
+
+      # The job container does not run the image entrypoint, which would update Cosyses on start
+      - name: Install tools
+        run: |
+          cosyses update
+          cosyses Git 2.34
+          cosyses PHP 8.3
+          cosyses PHP 8.3 extension.sh --extensions gmp,mbstring,xml,zip
+          cosyses Composer 2.9
+          cosyses Box 4.7
+          cosyses Phpacker 0.6
+
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - name: Determine version
+        id: version
+        env:
+          BUMP: ${{ inputs.bump }}
+          MESSAGE: ${{ inputs.message }}
+        run: |
+          git config --global --add safe.directory "${GITHUB_WORKSPACE}"
+
+          # Only tags of the current branch, so that a version branch continues its own line
+          lastVersion=$(git tag -l --merged HEAD | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1 || true)
+          if [[ -z "${lastVersion}" ]]; then
+            lastVersion="0.0.0"
+          fi
+
+          IFS=. read -r major minor patch <<< "${lastVersion}"
+          case "${BUMP}" in
+            major) version="$((major+1)).0.0";;
+            minor) version="${major}.$((minor+1)).0";;
+            *) version="${major}.${minor}.$((patch+1))";;
+          esac
+
+          if git rev-parse --quiet --verify "refs/tags/${version}" >/dev/null; then
+            >&2 echo "Tag already exists: ${version}"
+            exit 1
+          fi
+          if [[ "${lastVersion}" != "0.0.0" ]] && [[ $(git rev-list -n 1 "${lastVersion}") == $(git rev-parse HEAD) ]]; then
+            >&2 echo "Nothing to release, HEAD is already tagged as: ${lastVersion}"
+            exit 1
+          fi
+
+          message="${MESSAGE}"
+          if [[ -z "${message}" ]]; then
+            message=$(git log -1 --format=%s)
+          fi
+
+          echo "Version: ${lastVersion} -> ${version}"
+          echo "Message: ${message}"
+          if [[ "${lastVersion}" != "0.0.0" ]]; then
+            echo "Commits to release:"
+            git log --oneline "${lastVersion}..HEAD"
+          fi
+
+          echo "version=${version}" >> "${GITHUB_OUTPUT}"
+          {
+            echo "message<<MESSAGE_END"
+            echo "${message}"
+            echo "MESSAGE_END"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Build
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          sed -i -E "s/('version' => ')[^']*(')/\1${VERSION}\2/" config/app.php
+          sed -i -E "s/^Version: .*/Version: ${VERSION}/" build/linux/debian/DEBIAN/control
+
+          composer install --ansi --no-interaction --no-progress
+          composer build
+
+          builtVersion=$(php build/redam.phar --version)
+          if [[ "${builtVersion}" != "Redam ${VERSION}" ]]; then
+            >&2 echo "Built Phar reports: ${builtVersion}, expected: Redam ${VERSION}"
+            exit 1
+          fi
+
+      - name: Commit, tag and push
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          MESSAGE: ${{ steps.version.outputs.message }}
+          BRANCH: ${{ github.ref_name }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit --quiet -m "${MESSAGE}"
+          git tag "${VERSION}"
+          git push --quiet origin "HEAD:refs/heads/${BRANCH}"
+          git push --quiet origin "refs/tags/${VERSION}"
+          echo "Pushed ${BRANCH} and tag: ${VERSION}"
+
+      - name: Create release
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          MESSAGE: ${{ steps.version.outputs.message }}
+        run: |
+          jq -n --arg tag "${VERSION}" --arg name "${MESSAGE}" '{tag_name: $tag, name: $name, body: ""}' | \
+            curl -sS --fail-with-body -X POST \
+              -H "Authorization: Bearer ${GITHUB_TOKEN}" \
+              -H "Accept: application/vnd.github+json" \
+              -H "X-GitHub-Api-Version: 2022-11-28" \
+              --data @- "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/releases" | jq -r '"Created release: " + .html_url'
