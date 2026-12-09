@@ -35,6 +35,46 @@ or
 curl -sLO https://raw.githubusercontent.com/redam-app/app/refs/tags/1.0.0/build/linux/linux-x64 && chmod +x linux-x64 && mv linux-x64 redam
 ```
 
+## Configuration
+
+Redam reads `env.ini` in the current directory. It lists the servers and their database components and is written
+with the `env:init:*` commands:
+
+```bash
+redam env:init:server --name db --type docker --container project_database
+redam env:init:database --serverName db --type mysql --dbVersion 8.4 --user app --password secret --name app
+```
+
+Server types:
+
+| Type      | Runs the scripts                                                                  |
+|-----------|-----------------------------------------------------------------------------------|
+| `local`   | on this system                                                                    |
+| `remote`  | on this system, against a database server on `--host`                             |
+| `docker`  | inside the Docker container `--container` (`docker cp` and `docker exec`)         |
+| `ssh`     | on `--host` over SSH (built-in SSH client)                                        |
+| `seclib`  | on `--host` over SSH (currently the same as `ssh`)                                |
+| `openssh` | on `--host` over SSH (`ssh`/`scp` binaries)                                       |
+
+## Settings optimization
+
+```bash
+redam optimize-settings [--interval 600] [--memory 4G] [--memoryShare 75] [--apply] [--configFile <file>]
+```
+
+Checks the settings of MySQL and MariaDB servers against their workload and the limits of the system they run on, and
+recommends better values: InnoDB buffer pool and redo log, connections, table and thread caches, temporary tables,
+sort buffer, key buffer and query cache. Every increase is checked against the memory budget (`--memoryShare` percent of
+the memory, detected from the system or the container limit, or given with `--memory`), the open files limit and the
+free disk space; where a limit prevents a better value, the report says which limit to raise.
+
+- Without `--interval`, the counters since the server start are used. With `--interval <seconds>`, the workload is
+  measured while the application runs, e.g. during imports or peak hours.
+- `--rootUser` / `--rootPassword` read the table sizes of all databases and are needed to change settings.
+- `--apply` sets the recommended values: with `SET PERSIST` on MySQL 8.0+; on MariaDB and MySQL 5.7 with `SET GLOBAL`
+  plus an entry in the option file given with `--configFile` (settings that need a restart only go there).
+- Without `--apply`, the report ends with the statements to apply the values by hand.
+
 ## Update
 
 ```bash
