@@ -353,6 +353,12 @@ innodbTables=0
 myisamIndexSize=0
 tableCount=0
 
+# MySQL 8.0+ caches the table statistics of information_schema for a day by default, too old for growing data
+freshStatistics=
+if [[ "${isMariaDB}" == "no" ]] && [[ "${version}" -ge 80000 ]]; then
+  freshStatistics="SET SESSION information_schema_stats_expiry = 0; "
+fi
+
 while IFS=$'\t' read -r engine tables size indexSize; do
   tableCount=$((tableCount + tables))
   if [[ "${engine}" == "InnoDB" ]]; then
@@ -361,7 +367,7 @@ while IFS=$'\t' read -r engine tables size indexSize; do
   elif [[ "${engine}" == "MyISAM" ]]; then
     myisamIndexSize="${indexSize}"
   fi
-done < <(sql "SELECT ENGINE, COUNT(*), COALESCE(SUM(DATA_LENGTH + INDEX_LENGTH), 0), COALESCE(SUM(INDEX_LENGTH), 0)
+done < <(sql "${freshStatistics}SELECT ENGINE, COUNT(*), COALESCE(SUM(DATA_LENGTH + INDEX_LENGTH), 0), COALESCE(SUM(INDEX_LENGTH), 0)
   FROM information_schema.TABLES WHERE TABLE_TYPE = 'BASE TABLE'
   AND TABLE_SCHEMA NOT IN ('information_schema', 'performance_schema') AND ENGINE IS NOT NULL GROUP BY ENGINE")
 
@@ -415,12 +421,25 @@ globalMemory()
   echo "${size}"
 }
 
-temporaryTableMemory()
+# largest in-memory temporary table of a query
+temporaryTableLimit()
 {
   local size
   size=$(var tmp_table_size)
-  if [[ $(var max_heap_table_size) -lt "${size}" ]]; then
+  # max_heap_table_size only limits MEMORY tables, which MySQL 8.0+ no longer uses for internal temporary tables
+  if [[ "${variables[internal_tmp_mem_storage_engine]}" != "TempTable" ]] && [[ $(var max_heap_table_size) -lt "${size}" ]]; then
     size=$(var max_heap_table_size)
+  fi
+  echo "${size}"
+}
+
+temporaryTableMemory()
+{
+  local size
+  size=$(temporaryTableLimit)
+  # MySQL 8.0+ keeps internal temporary tables of all connections in the TempTable engine, up to temptable_max_ram
+  if [[ "${variables[internal_tmp_mem_storage_engine]}" == "TempTable" ]]; then
+    size=$((size + $(var temptable_max_ram)))
   fi
   echo "${size}"
 }
@@ -428,8 +447,22 @@ temporaryTableMemory()
 # memory the server can use when the given number of connections each use their buffers
 memoryFor()
 {
-  echo $(( $(globalMemory) + ${1} * $(perConnectionMemory) + $(temporaryTableMemory) ))
+  echo $(( $(globalMemory) + ${1} * $(perConnectionMemory) + $(temporaryTableMemory) + performanceSchemaMemory ))
 }
+
+# the performance schema allocates its memory at startup and as needed, its current size is what it takes
+performanceSchemaMemory=0
+performanceSchemaKnown="off"
+if [[ "${variables[performance_schema]}" == "ON" ]]; then
+  performanceSchemaKnown="yes"
+  performanceSchemaMemory=$(sql "SELECT COALESCE(SUM(CURRENT_NUMBER_OF_BYTES_USED), 0)
+    FROM performance_schema.memory_summary_global_by_event_name
+    WHERE EVENT_NAME LIKE 'memory/performance_schema/%'" 2>/dev/null || true)
+  if [[ ! "${performanceSchemaMemory}" =~ ^[0-9]+$ ]]; then
+    performanceSchemaMemory=0
+    performanceSchemaKnown="no"
+  fi
+fi
 
 maxUsedConnections=$(stat max_used_connections)
 megabyte=$((1024 * 1024))
@@ -555,7 +588,7 @@ fi
 # Temporary tables
 temporaryTables=$(delta created_tmp_tables)
 temporaryDiskTables=$(delta created_tmp_disk_tables)
-temporaryTableSize=$(temporaryTableMemory)
+temporaryTableSize=$(temporaryTableLimit)
 if [[ "${temporaryTables}" -ge 100 ]] && [[ $((temporaryDiskTables * 100)) -gt $((temporaryTables * 25)) ]] \
   && [[ "${temporaryTableSize}" -lt $((64 * megabyte)) ]]; then
   wantedTemporaryTableSize=$((temporaryTableSize * 2))
@@ -586,6 +619,107 @@ fullJoinsPerHour=$(perHour "${fullJoins}")
 if [[ "${fullJoins}" -ge 10 ]] && [[ "${fullJoinsPerHour}" -gt 0 ]]; then
   notes+=("${fullJoinsPerHour} joins per hour use no index: that is solved with indexes, not with settings (find them \
 with the slow query log and log_queries_not_using_indexes)")
+fi
+
+# Binary log cache: transactions that do not fit are written to a temporary file first
+if [[ "${variables[log_bin]}" == "ON" ]]; then
+  binlogCacheUse=$(delta binlog_cache_use)
+  binlogCacheDiskUse=$(delta binlog_cache_disk_use)
+  binlogCache=$(var binlog_cache_size)
+  if [[ "${binlogCacheUse}" -ge 1000 ]] && [[ $((binlogCacheDiskUse * 100)) -gt $((binlogCacheUse * 10)) ]] \
+    && [[ "${binlogCache}" -lt $((4 * megabyte)) ]]; then
+    recommend binlog_cache_size $((binlogCache * 2)) bytes yes \
+      "$(percent "${binlogCacheDiskUse}" "${binlogCacheUse}") of the transactions did not fit into the binary log cache"
+  fi
+fi
+
+# Name resolution: a reverse DNS lookup for every new connection, unless all accounts use addresses
+isAddressHost()
+{
+  local host="${1}"
+  if [[ -z "${host}" ]] || [[ "${host}" == "localhost" ]] || [[ "${host}" =~ ^[0-9.%_/]+$ ]]; then
+    return 0
+  fi
+  [[ "${host}" == *:* ]] && [[ "${host}" =~ ^[0-9a-fA-F:.%_/]+$ ]]
+}
+
+if [[ "${variables[skip_name_resolve]}" == "OFF" ]]; then
+  reason="every new connection waits for a reverse DNS lookup of the client address"
+  if accounts=$(sql "SELECT User, Host FROM mysql.user
+    WHERE User NOT IN ('mysql.sys', 'mysql.session', 'mysql.infoschema', 'mariadb.sys')" 2>/dev/null); then
+    nameAccounts=()
+    declare -A localUsers
+    declare -A networkUsers
+    while IFS=$'\t' read -r accountUser accountHost; do
+      if [[ -z "${accountUser}${accountHost}" ]]; then
+        continue
+      fi
+      if ! isAddressHost "${accountHost}"; then
+        nameAccounts+=("'${accountUser}'@'${accountHost}'")
+      elif [[ "${accountHost}" == "localhost" ]]; then
+        localUsers["${accountUser}"]=1
+      elif [[ "${accountHost}" == "%" ]] || [[ "${accountHost}" == "127.0.0.1" ]] || [[ "${accountHost}" == "::1" ]]; then
+        networkUsers["${accountUser}"]=1
+      fi
+    done <<< "${accounts}"
+    # without name resolution, connections over TCP to 127.0.0.1 no longer match accounts for localhost
+    localOnlyAccounts=()
+    for accountUser in "${!localUsers[@]}"; do
+      if [[ -z "${networkUsers[${accountUser}]+isset}" ]]; then
+        localOnlyAccounts+=("'${accountUser}'@'localhost'")
+      fi
+    done
+    if [[ "${#nameAccounts[@]}" -gt 0 ]]; then
+      limits+=("skip_name_resolve: ${reason}, but the accounts ${nameAccounts[*]} use host names: change them to IP \
+addresses or ranges first")
+    elif [[ "${#localOnlyAccounts[@]}" -gt 0 ]]; then
+      limits+=("skip_name_resolve: ${reason}, but connections over TCP to 127.0.0.1 would then no longer match the \
+accounts ${localOnlyAccounts[*]}: add the same accounts for '127.0.0.1' first (Redam connects that way, too)")
+    else
+      recommend skip_name_resolve ON text no "${reason}, all accounts use addresses"
+    fi
+  else
+    notes+=("Every new connection waits for a reverse DNS lookup of the client address: skip_name_resolve would avoid \
+it, checking that all accounts use addresses needs --rootUser")
+  fi
+fi
+
+# Slow query log: shows which queries to improve
+slowQueries=$(delta slow_queries)
+longQueryTime="${variables[long_query_time]%%.*}"
+if [[ ! "${longQueryTime}" =~ ^[0-9]+$ ]]; then
+  longQueryTime=10
+fi
+if [[ "${variables[slow_query_log]}" == "OFF" ]]; then
+  if [[ "${slowQueries}" -gt 0 ]]; then
+    reason="${slowQueries} queries took longer than ${longQueryTime}s, the log shows which"
+  else
+    reason="the log shows which queries are slow"
+  fi
+  recommend slow_query_log ON text yes "${reason} (${variables[slow_query_log_file]})"
+fi
+if [[ "${longQueryTime}" -ge 2 ]]; then
+  recommend long_query_time 1 count yes "queries are only logged as slow after ${longQueryTime}s"
+fi
+
+# Deadlocks: details are only logged with innodb_print_all_deadlocks
+if [[ "${variables[innodb_print_all_deadlocks]}" == "OFF" ]]; then
+  # MariaDB counts them in its status, MySQL 8.0+ counts the deadlock errors the applications got (one deadlock can
+  # abort several statements), before that only InnoDB's own metric is available
+  deadlocks=
+  if [[ -n "${status[innodb_deadlocks]+isset}" ]]; then
+    deadlocks=$(delta innodb_deadlocks)
+  elif [[ "${isMariaDB}" == "no" ]] && [[ "${version}" -ge 80000 ]]; then
+    deadlocks=$(sql "SELECT SUM_ERROR_RAISED FROM performance_schema.events_errors_summary_global_by_error
+      WHERE ERROR_NAME = 'ER_LOCK_DEADLOCK'" 2>/dev/null || true)
+  fi
+  if [[ ! "${deadlocks}" =~ ^[0-9]+$ ]]; then
+    deadlocks=$(sql "SELECT COUNT FROM information_schema.INNODB_METRICS WHERE NAME = 'lock_deadlocks'" 2>/dev/null || true)
+  fi
+  if [[ "${deadlocks}" =~ ^[0-9]+$ ]] && [[ "${deadlocks}" -gt 0 ]]; then
+    recommend innodb_print_all_deadlocks ON text yes \
+      "${deadlocks} times a transaction was aborted because of a deadlock, the error log then shows the transactions involved"
+  fi
 fi
 
 # InnoDB buffer pool: gets what the memory budget leaves after the other buffers
@@ -673,12 +807,21 @@ else
     redoDynamic="no"
   fi
 fi
-if [[ "${redoWrittenPerHour}" -gt "${redoCapacity}" ]] && [[ "${redoWrittenPerHour}" -gt $((64 * megabyte)) ]]; then
-  wantedRedo=$(roundUp "${redoWrittenPerHour}" $((64 * megabyte)))
+# the log should hold an hour of writes at peak times: a measured interval shows the current rate, the average since the
+# start hides the peaks, so twice of it is taken
+if [[ "${interval}" -gt 0 ]]; then
+  redoNeeded="${redoWrittenPerHour}"
+  reason="$(human "${redoWrittenPerHour}") per hour were written to the redo log, it holds $(human "${redoCapacity}")"
+else
+  redoNeeded=$((redoWrittenPerHour * 2))
+  reason="on average $(human "${redoWrittenPerHour}") per hour are written to the redo log, it holds \
+$(human "${redoCapacity}"), too little for peaks of twice that"
+fi
+if [[ "${redoNeeded}" -gt "${redoCapacity}" ]] && [[ "${redoNeeded}" -gt $((64 * megabyte)) ]]; then
+  wantedRedo=$(roundUp "${redoNeeded}" $((64 * megabyte)))
   if [[ "${wantedRedo}" -gt $((16 * 1024 * megabyte)) ]]; then
     wantedRedo=$((16 * 1024 * megabyte))
   fi
-  reason="$(human "${redoWrittenPerHour}") are written to the redo log per hour, it holds $(human "${redoCapacity}")"
   if [[ -n "${dataDirectoryFree}" ]] && [[ $((wantedRedo - redoCapacity)) -gt $((dataDirectoryFree / 2)) ]]; then
     limits+=("${redoName}: ${reason}, but the data directory has only $(human "${dataDirectoryFree}") free")
   else
@@ -700,6 +843,24 @@ fi
 
 # Memory with the recommended settings
 peakMemory=$(memoryFor "$(var max_connections)")
+
+# MySQL 8.4 reserves at least 1G for in-memory temporary tables, more than small servers have: larger temporary tables
+# go to disk instead
+temptableMaxRam=$(var temptable_max_ram)
+if [[ "${budget}" -gt 0 ]] && [[ "${peakMemory}" -gt "${budget}" ]] \
+  && [[ "${variables[internal_tmp_mem_storage_engine]}" == "TempTable" ]] && [[ "${temptableMaxRam}" -gt $((budget / 8)) ]]; then
+  wantedTemptableRam=$(roundDown $((budget / 8)) $((16 * megabyte)))
+  if [[ "${wantedTemptableRam}" -lt $((64 * megabyte)) ]]; then
+    wantedTemptableRam=$((64 * megabyte))
+  fi
+  if [[ "${wantedTemptableRam}" -lt "${temptableMaxRam}" ]]; then
+    recommend temptable_max_ram "${wantedTemptableRam}" bytes yes \
+      "in-memory temporary tables may use $(human "${temptableMaxRam}"), too much for a $(human "${budget}") budget, \
+larger ones go to disk instead"
+    peakMemory=$(memoryFor "$(var max_connections)")
+  fi
+fi
+
 usedMemory=$(memoryFor "${maxUsedConnections}")
 if [[ "${budget}" -gt 0 ]] && [[ "${peakMemory}" -gt "${budget}" ]]; then
   if [[ "${usedMemory}" -le "${budget}" ]] && [[ $((maxUsedConnections * 2)) -lt $(var max_connections) ]]; then
@@ -813,7 +974,13 @@ if [[ "${budget}" -gt 0 ]]; then
     memoryLine="${memoryLine} (exceeded when all connections are used)"
   fi
 fi
-echo "${memoryLine} (without performance_schema)"
+if [[ "${performanceSchemaKnown}" == "yes" ]]; then
+  echo "${memoryLine}, including $(human "${performanceSchemaMemory}") of the performance schema"
+elif [[ "${performanceSchemaKnown}" == "no" ]]; then
+  echo "${memoryLine}, without the performance schema (its memory is not readable for ${databaseUser})"
+else
+  echo "${memoryLine}"
+fi
 
 if [[ "${#recommendationNames[@]}" -eq 0 ]]; then
   exit 0

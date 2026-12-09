@@ -63,10 +63,13 @@ redam optimize-settings [--interval 600] [--memory 4G] [--memoryShare 75] [--app
 ```
 
 Checks the settings of MySQL and MariaDB servers against their workload and the limits of the system they run on, and
-recommends better values: InnoDB buffer pool and redo log, connections, table and thread caches, temporary tables,
-sort buffer, key buffer and query cache. Every increase is checked against the memory budget (`--memoryShare` percent of
-the memory, detected from the system or the container limit, or given with `--memory`), the open files limit and the
-free disk space; where a limit prevents a better value, the report says which limit to raise.
+recommends better values: InnoDB buffer pool and redo log, connections, table and thread caches, temporary tables
+(including MySQL's TempTable memory), sort buffer, key buffer, binary log cache and query cache, name resolution
+(`skip_name_resolve`, only when no account depends on it) and the diagnostics that help find slow queries and deadlocks
+(slow query log, `innodb_print_all_deadlocks`). Every increase is checked against the memory budget (`--memoryShare`
+percent of the memory, detected from the system or the container limit, or given with `--memory`; the performance schema
+is counted), the open files limit and the free disk space; where a limit prevents a better value, the report says which
+limit to raise.
 
 - Without `--interval`, the counters since the server start are used. With `--interval <seconds>`, the workload is
   measured while the application runs, e.g. during imports or peak hours.
